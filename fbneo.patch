@@ -1,0 +1,428 @@
+diff --git a/src/burn/drv/neogeo/neo_run.cpp b/src/burn/drv/neogeo/neo_run.cpp
+index b4723ea..fd5e914 100644
+--- a/src/burn/drv/neogeo/neo_run.cpp
++++ b/src/burn/drv/neogeo/neo_run.cpp
+@@ -269,6 +269,8 @@ static UINT8 *Neo68KRAM, *NeoZ80RAM, *NeoNVRAM, *NeoNVRAM2, *NeoMemoryCard;
+ 
+ static UINT32 nNeo68KRAMLen = 0x010000;
+ 
++extern "C" __declspec(dllexport) int kx_small; int kx_small = 0;
++#define KXM(n) (kx_small ? (UINT8*)calloc(1, n) : (UINT8*)BurnMalloc(n))
+ static UINT32 nSpriteSize[MAX_SLOT] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+ static UINT32 nCodeSize[MAX_SLOT]   = { 0, 0, 0, 0, 0, 0, 0, 0 };
+ 
+@@ -726,7 +728,7 @@ static INT32 LoadRoms()
+ //		nSpriteSize[nNeoActiveSlot] = 0x5000000;
+ //	}
+ 
+-	NeoSpriteROM[nNeoActiveSlot] = (UINT8*)BurnMalloc(nSpriteSize[nNeoActiveSlot] < (nNeoTileMask[nNeoActiveSlot] << 7) ? ((nNeoTileMask[nNeoActiveSlot] + 1) << 7) : nSpriteSize[nNeoActiveSlot]);
++	NeoSpriteROM[nNeoActiveSlot] = KXM(nSpriteSize[nNeoActiveSlot] < (nNeoTileMask[nNeoActiveSlot] << 7) ? ((nNeoTileMask[nNeoActiveSlot] + 1) << 7) : nSpriteSize[nNeoActiveSlot]);
+ 	if (NeoSpriteROM[nNeoActiveSlot] == NULL) {
+ 		return 1;
+ 	}
+@@ -753,7 +755,7 @@ static INT32 LoadRoms()
+ 
+ 	// Load sprite data
+ 	// nSpriteRomSize - Make sure the 6C ROMs are decrypted correctly (NeoCMCDecrypt).
+-	NeoLoadSprites(pInfo->nSpriteOffset, pInfo->nSpriteNum, NeoSpriteROM[nNeoActiveSlot], nSpriteRomSize);
++	if (!kx_small) NeoLoadSprites(pInfo->nSpriteOffset, pInfo->nSpriteNum, NeoSpriteROM[nNeoActiveSlot], nSpriteRomSize);
+ 
+ 	NeoTextROM[nNeoActiveSlot] = (UINT8*)BurnMalloc(nNeoTextROMSize[nNeoActiveSlot]);
+ 	if (NeoTextROM[nNeoActiveSlot] == NULL) {
+@@ -824,13 +826,13 @@ static INT32 LoadRoms()
+ 	NeoDecodeText(0, nNeoTextROMSize[nNeoActiveSlot], NeoTextROM[nNeoActiveSlot], NeoTextROM[nNeoActiveSlot]);
+ 
+ 	// Decode sprite data
+-	NeoDecodeSprites(NeoSpriteROM[nNeoActiveSlot], nSpriteSize[nNeoActiveSlot]);
++	if (!kx_small) NeoDecodeSprites(NeoSpriteROM[nNeoActiveSlot], nSpriteSize[nNeoActiveSlot]);
+ 
+ 	if (pInfo->nADPCMANum) {
+ 		struct BurnRomInfo ri;
+ 		UINT8* pADPCMData;
+ 
+-		YM2610ADPCMAROM[nNeoActiveSlot]	= (UINT8*)BurnMalloc(nYM2610ADPCMASize[nNeoActiveSlot]);
++		YM2610ADPCMAROM[nNeoActiveSlot]	= KXM(nYM2610ADPCMASize[nNeoActiveSlot]);
+ 		if (YM2610ADPCMAROM[nNeoActiveSlot] == NULL) {
+ 			return 1;
+ 		}
+@@ -846,7 +848,7 @@ static INT32 LoadRoms()
+ 			pADPCMData = YM2610ADPCMAROM[nNeoActiveSlot] + 0x200000;
+ 		}
+ 
+-		NeoLoadADPCM(pInfo->nADPCMOffset, pInfo->nADPCMANum, pADPCMData);
++		if (!kx_small) NeoLoadADPCM(pInfo->nADPCMOffset, pInfo->nADPCMANum, pADPCMData);
+ 
+ 		if (BurnDrvGetHardwareCode() & HARDWARE_SNK_SWAPV) {
+ 			for (INT32 i = 0; i < 0x00200000; i++) {
+@@ -979,6 +981,7 @@ inline static void MapPalette(INT32 nBank)
+ 	}
+ }
+ 
++extern "C" { const UINT8* kxBank; }	// kofsim: the ROM bank for the translated code
+ static void Bankswitch(UINT32 nBank)
+ {
+ 	nBank = 0x100000 + ((nBank & 7) << 20);
+@@ -988,13 +991,14 @@ static void Bankswitch(UINT32 nBank)
+ 
+ 	if (nBank != nNeo68KROMBank) {
+ //		bprintf(PRINT_NORMAL, "Bankswitched main ROM, new address is 0x%08X.\n", nBank);
+-		nNeo68KROMBank = nBank;
+-		SekMapMemory(Neo68KROMActive + nNeo68KROMBank, 0x200000, 0x2FFFFF, MAP_ROM);
++		nNeo68KROMBank = nBank; kxBank = Neo68KROMActive + nBank;	// (read by the CPU through kxBank, see m68000_intf.cpp: no mapping of 1,024 pages)
++		if (0) SekMapMemory(Neo68KROMActive + nNeo68KROMBank, 0x200000, 0x2FFFFF, MAP_ROM);
+ 	}
+ }
+ 
+ void NeoMapBank()
+ {
++	kxBank = Neo68KROMActive + nNeo68KROMBank;
+ 	SekMapMemory(Neo68KROMActive + nNeo68KROMBank, 0x200000, 0x2FFFFF, MAP_ROM);
+ }
+ 
+@@ -1056,8 +1060,10 @@ static void __fastcall neogeoWriteWordBankswitch(UINT32 sekAddress, UINT16 wordV
+ // ----------------------------------------------------------------------------
+ // CPU synchronisation
+ 
++static bool kxFast = false;	// kofsim: no sound CPU
+ static inline void neogeoSynchroniseZ80(INT32 nExtraCycles)
+ {
++	if (kxFast) return;
+ #if defined Z80_SPEED_ADJUST
+ 	INT32 nCycles = SekTotalCycles() / 3 + nExtraCycles;
+ #else
+@@ -1158,6 +1164,7 @@ static UINT8 __fastcall vliner_timing(UINT32 sekAddress)
+ 
+ static void NeoMapActiveCartridge()
+ {
++	if (kxFast && Neo68KROMActive && Neo68KROMActive == Neo68KROM[nNeoActiveSlot]) return;	// kofsim: the same cartridge again (the system program asks for it now and then)
+ 	if (!(nNeoSystemType & NEO_SYS_CART)) {
+ 		nNeoActiveSlot = 0;
+ 		return;
+@@ -1919,6 +1926,7 @@ static void NeoOstSend(UINT32 nCode)
+ 
+ static inline void SendSoundCommand(UINT8 nCommand)
+ {
++	if (kxFast) { nSoundLatch = nCommand; nSoundStatus |= 1; return; }
+ 	if (ZetGetActive() == -1) return;
+ //	bprintf(PRINT_NORMAL, _T("  - Sound command sent (0x%02X).\n"), nCommand);
+ 
+@@ -5297,3 +5305,54 @@ INT32 NeoFrame()
+ 
+ 	return 0;
+ }
++
++// ---- kofsim (offline research): one frame without picture, sound and sound CPU, and the exact small state of the 68000 side ----
++extern INT8* SekM68KContext[]; extern INT32 nSekIRQPending[]; extern INT32 nSekVIRQPending[][8]; extern "C" unsigned int m68k_context_size_no_pointers();
++#define KX_API extern "C" __declspec(dllexport)
++struct KxVars { INT32 irq, virq[8], extra, irqack, irqctl, irqcyc, wd, inputsel, modulo, sprframe, sprspeed, sprtimer; UINT32 irqoff, bank, vram, vptr; UINT8 snd, rep, led, pad; };
++KX_API void kx_fast(int on) { kxFast = on != 0; }
++extern "C" UINT8* kx_rtc(INT32* n);
++#define KX_NV 0x200	// battery RAM: the counters the system program reads (they move the timing = the game's random numbers)
++KX_API int kx_ctx_size() { INT32 r; kx_rtc(&r); return ((int)m68k_context_size_no_pointers() + (int)sizeof(KxVars) + KX_NV + r + 7) & ~7; }
++KX_API void kx_ctx_get(UINT8* p)
++{
++	INT32 n = m68k_context_size_no_pointers(); memcpy(p, SekM68KContext[0], n); KxVars v; memset(&v, 0, sizeof(v)); v.irq = nSekIRQPending[0]; memcpy(v.virq, nSekVIRQPending[0], 32);
++	v.extra = nCyclesExtra[0]; v.irqack = nIRQAcknowledge; v.irqctl = nIRQControl; v.irqcyc = nIRQCycles; v.wd = nNeoWatchdog; v.inputsel = nInputSelect; v.modulo = nNeoGraphicsModulo; v.sprframe = nNeoSpriteFrame; v.sprspeed = nSpriteFrameSpeed; v.sprtimer = nSpriteFrameTimer;
++	v.irqoff = nIRQOffset; v.bank = nNeo68KROMBank; v.vram = (UINT32)(NeoGraphicsRAMBank - NeoGraphicsRAM); v.vptr = NeoGraphicsRAMPointer; v.snd = nSoundLatch; v.rep = nSoundReply; v.led = nLEDLatch; memcpy(p + n, &v, sizeof(v)); p += n + sizeof(v); memcpy(p, NeoNVRAM, KX_NV); UINT8* q = kx_rtc(&n); memcpy(p + KX_NV, q, n);
++}
++KX_API void kx_ctx_set(const UINT8* p)
++{
++	INT32 n = m68k_context_size_no_pointers(); memcpy(SekM68KContext[0], p, n); KxVars v; memcpy(&v, p + n, sizeof(v)); p += n + sizeof(v); memcpy(NeoNVRAM, p, KX_NV); UINT8* q = kx_rtc(&n); memcpy(q, p + KX_NV, n); nSekIRQPending[0] = v.irq; memcpy(nSekVIRQPending[0], v.virq, 32);
++	nCyclesExtra[0] = v.extra; nIRQAcknowledge = v.irqack; nIRQControl = v.irqctl; nIRQCycles = v.irqcyc; nNeoWatchdog = v.wd; nInputSelect = v.inputsel; nNeoGraphicsModulo = v.modulo; nNeoSpriteFrame = v.sprframe; nSpriteFrameSpeed = v.sprspeed; nSpriteFrameTimer = v.sprtimer;
++	nIRQOffset = v.irqoff; NeoGraphicsRAMBank = NeoGraphicsRAM + v.vram; NeoGraphicsRAMPointer = (UINT16)v.vptr; nSoundLatch = v.snd; nSoundReply = v.rep; nLEDLatch = v.led; nSoundStatus |= 1;
++	nNeo68KROMBank = v.bank; kxBank = Neo68KROMActive + nNeo68KROMBank;
++}
++KX_API UINT8* kx_ram() { return Neo68KRAM; }
++KX_API void kx_setram(UINT8* p);
++extern "C" { const UINT8* kxBios; UINT8* kxRam; const UINT8* kxRom; int kx_ev; void kx_vram(unsigned a, unsigned v) { if (a & 2) { *((UINT16*)(NeoGraphicsRAMBank + NeoGraphicsRAMPointer)) = v; NeoGraphicsRAMPointer += nNeoGraphicsModulo; } else if (a & 4) nNeoGraphicsModulo = ((INT16)v) << 1; else { NeoGraphicsRAMPointer = v << 1; NeoGraphicsRAMBank = NeoGraphicsRAM + ((v & 0x8000) << 1); } } }	// (picture memory: address, data, step; as neogeoWriteWordVideo)
++	// (translated code: gen68.py)
++extern "C" void kxPtr() { kxBios = Neo68KBIOS; kxRam = Neo68KRAM; kxRom = Neo68KFix[nNeoActiveSlot]; kxBank = Neo68KROMActive + nNeo68KROMBank; }
++KX_API void kx_setram(UINT8* p) { Neo68KRAM = kxRam = p; }	// the fight plays in this memory (64 KB)
++static inline void kxSegment()	// run the 68000 to nCyclesSegment, with the raster interrupt (as NeoFrame)
++{
++	while (SekTotalCycles() < nCyclesSegment) {
++		if ((nIRQControl & 0x10) && (nIRQCycles < NO_IRQ_PENDING) && (SekTotalCycles() >= nIRQCycles)) {
++			nIRQAcknowledge &= ~2; SekSetIRQLine(nScanlineIRQ, CPU_IRQSTATUS_ACK);
++			if (nIRQControl & 0x80) nIRQCycles += NeoConvertIRQPosition(nIRQOffset + 1);
++		}
++		if (nCyclesSegment < nIRQCycles || SekTotalCycles() >= nIRQCycles) SekRun(nCyclesSegment - SekTotalCycles()); else SekRun(nIRQCycles - SekTotalCycles());
++	}
++}
++KX_API void kx_frame(unsigned p1, unsigned p2)	// p1, p2: U D L R A B C D = bits 0..7
++{
++	NeoInput[5] = (NeoInput[5] & 0x1F) | 0x40; NeoInput[13] = 0; NeoInput[0] = (UINT8)p1; NeoInput[1] = (UINT8)p2; NeoInput[2] = bMemoryCardInserted ? 0x30 | (bMemoryCardWritable ? 0x40 : 0) : 0; NeoInput[3] = 0x20;
++	kxPtr(); SekNewFrame(); ZetOpen(0); SekOpen(0); SekIdle(nCyclesExtra[0]); uPD4990ANewFrame(nCyclesExtra[0]);
++	nCyclesSegment = nSekCyclesScanline * 16; kxSegment();
++	if ((nIRQControl & 8) == 0 && ++nSpriteFrameTimer > nSpriteFrameSpeed) { nSpriteFrameTimer = 0; nNeoSpriteFrame++; }
++	nCyclesSegment = nSekCyclesScanline * (16 + 24); kxSegment();
++	nCyclesSegment = nCyclesTotal[0]; kxSegment();
++	nIRQAcknowledge &= ~4; SekSetIRQLine(nVBLankIRQ, CPU_IRQSTATUS_ACK);
++	if ((nIRQControl & 0x40) && NeoConvertIRQPosition(nIRQOffset) < NO_IRQ_PENDING) nIRQCycles = nCyclesSegment + NeoConvertIRQPosition(nIRQOffset);
++	if (nIRQCycles < NO_IRQ_PENDING) { nIRQCycles -= nCyclesTotal[0]; if (nIRQCycles < 0) nIRQCycles = NO_IRQ_PENDING; }
++	uPD4990AUpdate(); nNeoWatchdog += SekTotalCycles(); nCyclesExtra[0] = SekTotalCycles() - nCyclesTotal[0]; SekClose(); ZetClose();
++}
+diff --git a/src/burn/drv/neogeo/neo_sprite.cpp b/src/burn/drv/neogeo/neo_sprite.cpp
+index 335631c..51cfa1b 100644
+--- a/src/burn/drv/neogeo/neo_sprite.cpp
++++ b/src/burn/drv/neogeo/neo_sprite.cpp
+@@ -304,6 +304,7 @@ static void NeoBlendInit(INT32 nSlot)
+ 	fclose (fa);
+ }
+ 
++extern "C" int kx_small;
+ INT32 NeoInitSprites(INT32 nSlot)
+ {
+ 	// Create a table that indicates if a tile is transparent
+@@ -311,7 +312,7 @@ INT32 NeoInitSprites(INT32 nSlot)
+ 
+ 	for (INT32 i = 0; i < nNeoMaxTile[nSlot]; i++) {
+ 		bool bTransparent = true;
+-		for (INT32 j = i << 7; j < (i + 1) << 7; j++) {
++		if (!kx_small) for (INT32 j = i << 7; j < (i + 1) << 7; j++) {
+ 			if (NeoSpriteROM[nSlot][j]) {
+ 				bTransparent = false;
+ 				break;
+diff --git a/src/burn/drv/neogeo/neo_upd4990a.cpp b/src/burn/drv/neogeo/neo_upd4990a.cpp
+index 56f19be..eff6647 100644
+--- a/src/burn/drv/neogeo/neo_upd4990a.cpp
++++ b/src/burn/drv/neogeo/neo_upd4990a.cpp
+@@ -303,3 +303,5 @@ UINT8 uPD4990ARead()
+ 	return (OUT << 1) | uPD4990A.TP;
+ }
+ 
++
++extern "C" UINT8* kx_rtc(INT32* n) { *n = sizeof(uPD4990A); return (UINT8*)&uPD4990A; }	// kofsim
+diff --git a/src/cpu/m68000_intf.cpp b/src/cpu/m68000_intf.cpp
+index a3b26d6..19e5641 100644
+--- a/src/cpu/m68000_intf.cpp
++++ b/src/cpu/m68000_intf.cpp
+@@ -257,11 +257,13 @@ inline static UINT8* SekFindPage(UINT32 a, INT32 nOffset)
+ }
+ 
+ // Normal memory access functions
++extern "C" { extern const UINT8* kxBank; extern UINT8* kxRam; }	// kofsim
+ inline static UINT8 ReadByte(UINT32 a)
+ {
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) - 1 < 2 && kxRam) { const UINT8* q = (a >> 20) == 1 ? kxRam + (a & 0xFFFF) : kxBank + (a & 0xFFFFF); return (a & 1) ? q[-1] : q[1]; }
+ 
+ //	bprintf(PRINT_NORMAL, _T("read8 0x%08X\n"), a);
+ 	#if defined (BUILD_WIN32)
+@@ -280,6 +282,7 @@ inline static UINT8 FetchByte(UINT32 a)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) - 1 < 2 && kxRam) { const UINT8* q = (a >> 20) == 1 ? kxRam + (a & 0xFFFF) : kxBank + (a & 0xFFFFF); return (a & 1) ? q[-1] : q[1]; }
+ 
+ //	bprintf(PRINT_NORMAL, _T("fetch8 0x%08X\n"), a);
+ 
+@@ -296,6 +299,7 @@ inline static void WriteByte(UINT32 a, UINT8 d)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) == 1 && kxRam) { UINT8* q = kxRam + (a & 0xFFFF); if (a & 1) q[-1] = d; else q[1] = d; return; }
+ 	#if defined (BUILD_WIN32)
+ 		CallRegisteredLuaMemHook(a, 1, d, LUAMEMHOOK_WRITE);
+ 	#endif
+@@ -334,6 +338,7 @@ inline static UINT16 ReadWord(UINT32 a)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) - 1 < 2 && kxRam) { const UINT8* q = (a >> 20) == 1 ? kxRam + (a & 0xFFFF) : kxBank + (a & 0xFFFFF); if (a & 1) return (q[-1] << 8) | ReadByte(a + 1); return *(const UINT16*)q; }
+ 
+ //	bprintf(PRINT_NORMAL, _T("read16 0x%08X\n"), a);
+ 	#if defined (BUILD_WIN32)
+@@ -360,6 +365,7 @@ inline static UINT16 FetchWord(UINT32 a)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) - 1 < 2 && kxRam) { const UINT8* q = (a >> 20) == 1 ? kxRam + (a & 0xFFFF) : kxBank + (a & 0xFFFFF); if (!(a & 1)) return *(const UINT16*)q; }
+ 
+ //	bprintf(PRINT_NORMAL, _T("fetch16 0x%08X\n"), a);
+ 
+@@ -383,6 +389,7 @@ inline static void WriteWord(UINT32 a, UINT16 d)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) == 1 && kxRam) { UINT8* q = kxRam + (a & 0xFFFF); if (a & 1) { WriteByte(a, d >> 8); WriteByte(a + 1, d); } else *(UINT16*)q = d; return; }
+ 
+ //	bprintf(PRINT_NORMAL, _T("write16 0x%08X\n"), a);
+ 	#if defined (BUILD_WIN32)
+@@ -435,6 +442,7 @@ inline static UINT32 ReadLong(UINT32 a)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) - 1 < 2 && kxRam) { const UINT8* q = (a >> 20) == 1 ? kxRam + (a & 0xFFFF) : kxBank + (a & 0xFFFFF); if (!(a & 1)) { UINT32 r = *(const UINT32*)q; return (r >> 16) | (r << 16); } return ((UINT32)ReadWord(a) << 16) | ReadWord(a + 2); }
+ 
+ //	bprintf(PRINT_NORMAL, _T("read32 0x%08X\n"), a);
+ 	#if defined (BUILD_WIN32)
+@@ -471,6 +479,7 @@ inline static UINT32 FetchLong(UINT32 a)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) - 1 < 2 && kxRam) { const UINT8* q = (a >> 20) == 1 ? kxRam + (a & 0xFFFF) : kxBank + (a & 0xFFFFF); if (!(a & 1)) { UINT32 r = *(const UINT32*)q; return (r >> 16) | (r << 16); } }
+ 
+ //	bprintf(PRINT_NORMAL, _T("fetch32 0x%08X\n"), a);
+ 
+@@ -505,6 +514,7 @@ inline static void WriteLong(UINT32 a, UINT32 d)
+ 	UINT8* pr;
+ 
+ 	a &= nSekAddressMaskActive;
++	if ((a >> 20) == 1 && kxRam) { UINT8* q = kxRam + (a & 0xFFFF); if (a & 1) { WriteWord(a, d >> 16); WriteWord(a + 2, d); } else *(UINT32*)q = (d >> 16) | (d << 16); return; }
+ 
+ //	bprintf(PRINT_NORMAL, _T("write32 0x%08X\n"), a);
+ 	#if defined (BUILD_WIN32)
+@@ -732,9 +742,15 @@ void __fastcall A68KChangePC(UINT32 pc)
+ 
+ #ifdef EMU_M68K
+ extern "C" {
+-UINT32 __fastcall M68KReadByte(UINT32 a) { return (UINT32)ReadByte(a); }
+-UINT32 __fastcall M68KReadWord(UINT32 a) { return (UINT32)ReadWord(a); }
+-UINT32 __fastcall M68KReadLong(UINT32 a) { return               ReadLong(a); }
++#ifdef KX_PROF
++extern "C" __declspec(dllexport) unsigned kx_rd[4096][3]; unsigned kx_rd[4096][3]; extern "C" __declspec(dllexport) int kx_rdn; int kx_rdn = 0;	// (address, PC) -> count
++static void kxLog(UINT32 a) { a &= 0xffffff; if (a < 0x300000 || (a >> 20) == 0xC) return; UINT32 pc = m68k_get_reg(NULL, M68K_REG_PPC) & 0xffffff; for (int i = 0; i < kx_rdn; i++) if (kx_rd[i][0] == a && kx_rd[i][1] == pc) { kx_rd[i][2]++; return; } if (kx_rdn < 4096) { kx_rd[kx_rdn][0] = a; kx_rd[kx_rdn][1] = pc; kx_rd[kx_rdn++][2] = 1; } }
++#else
++#define kxLog(a)
++#endif
++UINT32 __fastcall M68KReadByte(UINT32 a) { kxLog(a); return (UINT32)ReadByte(a); }
++UINT32 __fastcall M68KReadWord(UINT32 a) { kxLog(a); return (UINT32)ReadWord(a); }
++UINT32 __fastcall M68KReadLong(UINT32 a) { kxLog(a); return               ReadLong(a); }
+ 
+ UINT32 __fastcall M68KFetchByte(UINT32 a) { return (UINT32)FetchByte(a); }
+ UINT32 __fastcall M68KFetchWord(UINT32 a) { return (UINT32)FetchWord(a); }
+diff --git a/src/cpu/m68k/m68kcpu.c b/src/cpu/m68k/m68kcpu.c
+index a82f71d..a990fa4 100644
+--- a/src/cpu/m68k/m68kcpu.c
++++ b/src/cpu/m68k/m68kcpu.c
+@@ -821,79 +821,70 @@ int m68k_check_shouldinterrupt(void)
+ 
+ /* Execute some instructions until we use up num_cycles clock cycles */
+ /* ASG: removed per-instruction interrupt checks */
++#ifdef KX_PROF
++__declspec(dllexport) unsigned kx_hist[1 << 23];	/* instructions per address (>> 1) */
++#endif
++__declspec(dllexport) unsigned kx_idle[2] = { 0, 0 };	/* the waiting loop: start address, end address (0 = off) */
++#ifdef KX_NATIVE	/* translated code (kx68_gen*.c, made by gen68.py): entry of an address, 0 = none */
++extern int (* const kxF[])(m68ki_cpu_core* __restrict, int); extern const unsigned short kxI[]; extern const unsigned kxA[]; extern const int kxN; extern void kxPtr(void);
++static unsigned short kxT[0x80000 + 0x10000]; __declspec(dllexport) int kx_native = 0; __declspec(dllexport) unsigned kx_missed[0x90000]; __declspec(dllexport) int kx_budget = -1; __declspec(dllexport) unsigned kx_last = 0; __declspec(dllexport) unsigned kx_cnt[512];
++__declspec(dllexport) void kx_use(int on) { int i; for (i = 1; i <= kxN; i++) kxT[kxA[i] >= 0xC00000 ? 0x80000 + ((kxA[i] - 0xC00000) >> 1) : kxA[i] >> 1] = i; kx_native = on; kxPtr(); }
++#endif
++#ifdef KX_THREAD	/* the fast interpreter: kxi.c (genfast.py) */
++extern int kxi_run(m68ki_cpu_core* k); extern void kxPtr(void); __declspec(dllexport) int kx_thread = 0; __declspec(dllexport) void kx_use(int on) { kx_thread = on; kxPtr(); }
++#endif
+ int m68k_execute(int num_cycles)
+ {
+ 	m68ki_cpu.end_run = 0;
+-	if (m68ki_cpu.sleepuntilint) {
+-		return num_cycles;
+-	}
+-
+-	/* Set our pool of clock cycles available */
+-	SET_CYCLES(num_cycles);
+-	m68ki_cpu.initial_cycles = num_cycles;
+-
+-	int insn_cycles = GET_CYCLES();
+-
+-	/* See if interrupts came in */
++	if (m68ki_cpu.sleepuntilint) return num_cycles;
++	SET_CYCLES(num_cycles); m68ki_cpu.initial_cycles = num_cycles;
+ 	m68ki_check_interrupts();
+-
+-
+-	insn_cb(insn_cycles - GET_CYCLES());
+-
+-	/* Make sure we're not stopped */
+-	if(!CPU_STOPPED)
++	if (!CPU_STOPPED)
+ 	{
+-		/* Return point if we had an address error */
+-		m68ki_set_address_error_trap(); /* auto-disable (see m68kcpu.h) */
+-
+-		/* Main loop.  Keep going until we run out of clock cycles */
++		uint idle = kx_idle[0]; int at = 0;	/* idle: remaining cycles at the last pass of the loop start */
+ 		do
+ 		{
+-			insn_cycles = GET_CYCLES(); // dink
+-
+-			/* Set tracing accodring to T1. (T0 is done inside instruction) */
+-			m68ki_trace_t1(); /* auto-disable (see m68kcpu.h) */
+-
+-			/* Set the address space for reads */
+-			m68ki_use_data_space(); /* auto-disable (see m68kcpu.h) */
+-
+-			/* Call external hook to peek at CPU */
+-			m68ki_instr_hook(REG_PC); /* auto-disable (see m68kcpu.h) */
+-
+-			/* Record previous program counter */
+-			REG_PPC = REG_PC;
+-			#if defined (BUILD_WIN32)
+-				if (pc_changed_cb) {
+-					pc_changed_cb(REG_PC);
++#ifdef KX_THREAD
++			if (kx_thread) { int r = kxi_run(&m68ki_cpu); if (GET_CYCLES() <= 0 || m68ki_cpu.end_run) goto kx_end; if (r) continue; }
++#endif
++#ifdef KX_NATIVE
++			if (kx_native)
++			{
++				uint pc = REG_PC, t; int i;
++				while ((t = pc < 0x100000 ? pc >> 1 : pc - 0xC00000 < 0x20000 ? 0x80000 + ((pc - 0xC00000) >> 1) : 0) && (i = kxT[t]))
++				{
++					int r;
++#ifdef KX_DEBUG
++					if (kx_budget >= 0) { if (kx_budget == 0) break; kx_budget--; kx_last = pc; }
++#endif
++					r = kxF[i](&m68ki_cpu, kxI[i]);
++					if (GET_CYCLES() <= 0 || m68ki_cpu.end_run) goto kx_end;
++					if (!r) break;
++					pc = REG_PC;
+ 				}
+-			#endif
+-			/* Read an instruction and call its handler */
++				kx_missed[t]++;
++			}
++#endif
++			REG_PPC = REG_PC;
+ 			REG_IR = m68ki_read_imm_16();
+ 			m68ki_instruction_jump_table[REG_IR]();
+ 			USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
+-
+-			/* Trace m68k_exception, if necessary */
+-			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */
+-
+-			insn_cb(insn_cycles - GET_CYCLES()); // dink
+-		} while(GET_CYCLES() > 0 && !m68ki_cpu.end_run);
+-
+-		/* set previous PC to current PC for the next entry into the loop */
++#ifdef KX_PROF
++			kx_hist[(REG_PPC & 0xffffff) >> 1]++;
++#endif
++			if (REG_PC == idle && idle && REG_PPC > idle && REG_PPC <= kx_idle[1])	/* it waits for the next picture: skip whole turns of the loop, the last one runs as always */
++			{
++				int now = GET_CYCLES(), c = at - now;
++				if (c > 0 && c < 200 && now > c) USE_CYCLES((now - 1) / c * c);
++				at = GET_CYCLES();
++			}
++		} while (GET_CYCLES() > 0 && !m68ki_cpu.end_run);
++kx_end:
+ 		REG_PPC = REG_PC;
+ 	}
+-	else
+-		SET_CYCLES(0);
+-
+-
+-	/* return how many clocks we used */
++	else SET_CYCLES(0);
+ 	return m68ki_cpu.initial_cycles - GET_CYCLES();
+ }
+-
+-void m68k_megadrive_sr_checkint_mode(int onoff)
+-{
+-	megadrive_sr_checkint_mode = onoff;
+-}
+-
+ int m68k_executeMD(int num_cycles)
+ {
+ 	if (m68ki_cpu.sleepuntilint) {
